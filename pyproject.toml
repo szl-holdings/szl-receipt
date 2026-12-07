@@ -62,7 +62,7 @@ Homepage = "https://github.com/szl-holdings/szl-receipt"
 Source = "https://github.com/szl-holdings/szl-receipt"
 Issues = "https://github.com/szl-holdings/szl-receipt/issues"
 Changelog = "https://github.com/szl-holdings/szl-receipt/releases"
-Hugging Face = "https://huggingface.co/SZLHOLDINGS"
+"Hugging Face" = "https://huggingface.co/SZLHOLDINGS"
 
 
 [tool.hatch.build.targets.wheel]
