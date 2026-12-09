@@ -1,0 +1,68 @@
+{
+  "schema": "szl.wiring.v1",
+  "repository": "szl-holdings/szl-receipt",
+  "classification": "PARTIAL",
+  "target": "WIRED",
+  "layers": {
+    "python_backend": {
+      "present": true,
+      "existing": [
+        "szl_receipt package",
+        "PyPI distribution"
+      ]
+    },
+    "frontend_adapter": {
+      "present": false,
+      "reason": "cryptographic library; no UI contract"
+    },
+    "evidence_boundary": {
+      "present": true,
+      "existing": [
+        "DSSE/ECDSA receipt and hash-chain implementation"
+      ]
+    },
+    "ci_operations": {
+      "present": true,
+      "existing": [
+        "base-python-ci.yml",
+        "Scorecard"
+      ]
+    }
+  },
+  "quartet": {
+    "python": true,
+    "frontend": false,
+    "lean": false,
+    "rust": false,
+    "coq": false,
+    "rationale": "Receipt library is a Python evidence primitive; formal/native bindings require a separate compatibility contract."
+  },
+  "hf_alignment": {
+    "mapping_status": "NOT_APPLICABLE",
+    "candidate_assets": [],
+    "immutable_revision_required": false
+  },
+  "leader_study": [
+    {
+      "name": "in-toto",
+      "source": "https://github.com/in-toto/attestation",
+      "adoption": "Study verifiable supply-chain predicates."
+    },
+    {
+      "name": "Sigstore",
+      "source": "https://www.sigstore.dev/",
+      "adoption": "Study keyless/signature interoperability boundaries."
+    },
+    {
+      "name": "DSSE",
+      "source": "https://github.com/secure-systems-lab/dsse",
+      "adoption": "Study envelope and payload binding."
+    }
+  ],
+  "acceptance": [
+    "validate JSON manifest",
+    "run existing package and signature tests",
+    "verify PyPI metadata against commit"
+  ],
+  "rollback": "Delete manifest from branch."
+}
