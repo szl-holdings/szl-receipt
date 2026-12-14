@@ -1,6 +1,17 @@
 [![PyPI](https://img.shields.io/pypi/v/szl-receipt-dsse)](https://pypi.org/project/szl-receipt-dsse/) [![Python](https://img.shields.io/pypi/pyversions/szl-receipt-dsse)](https://pypi.org/project/szl-receipt-dsse/) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/szl-holdings/szl-receipt/badge)](https://scorecard.dev/viewer/?uri=github.com/szl-holdings/szl-receipt) [![CI](https://github.com/szl-holdings/szl-receipt/actions/workflows/base-python-ci.yml/badge.svg)](https://github.com/szl-holdings/szl-receipt/actions/workflows/base-python-ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
+## Scope and data boundary
+
+The excerpt describes a shared signed-receipt library for SZL components and does not define accepted or prohibited data classes. Any non-clinical, patient-data, PHI, or synthetic-only restriction is UNKNOWN.
+
 ## Quickstart
+
+## What this is NOT
+
+- It is not a hand-rolled DSSE or cryptography implementation; it uses `in-toto-attestation` for attestation construction and `cryptography` for the ECDSA P-256 signature primitive.
+- An unsigned receipt is not a successful verification: without a signing key, it is marked `UNSIGNED-honest`, and `verify_receipt` returns `(False, "unsigned-honest")`.
+- The dependency and toolchain controls are not a claim of byte-identical build archives; they fix dependency and toolchain selection only.
+- The published runtime dependencies are not exact pins; compatible ranges are declared, while `uv.lock` separately pins the repository development and release graph.
 
 ```bash
 pip install szl-receipt-dsse
