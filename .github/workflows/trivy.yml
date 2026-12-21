@@ -18,5 +18,5 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: szl-holdings/.github/.github/workflows/reusable-trivy.yml@ebd2128c691b850c84438b671fbb512945933776
+    uses: szl-holdings/.github/.github/workflows/reusable-trivy.yml@12fd7665c0b925b636efcbecc68c21483d4fa60a
     secrets: inherit
