@@ -17,5 +17,5 @@ jobs:
     permissions:
       contents: write
       security-events: write
-    uses: szl-holdings/.github/.github/workflows/reusable-sbom.yml@ebd2128c691b850c84438b671fbb512945933776
+    uses: szl-holdings/.github/.github/workflows/reusable-sbom.yml@12fd7665c0b925b636efcbecc68c21483d4fa60a
     secrets: inherit
