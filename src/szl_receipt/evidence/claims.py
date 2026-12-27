@@ -23,6 +23,7 @@ from __future__ import annotations
 import re
 import string
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional
 
 MEASURED = "MEASURED"
@@ -63,13 +64,22 @@ def _require(condition: bool, key: str, problem: str) -> None:
 
 
 def is_valid_digest(value: Any) -> bool:
-    """True iff *value* is a lowercase 64-char hex sha256 string."""
-    return isinstance(value, str) and bool(_DIGEST_RE.match(value))
+    """True iff *value* is an exact non-placeholder lowercase SHA-256 string."""
+    return (isinstance(value, str) and _DIGEST_RE.fullmatch(value) is not None
+            and value != "0" * 64)
 
 
 def is_valid_utc_timestamp(value: Any) -> bool:
-    """True iff *value* is an RFC3339 Z / +00:00 UTC timestamp."""
-    return isinstance(value, str) and bool(_TIMESTAMP_RE.match(value))
+    """True for a calendar-valid, Python-representable RFC3339 UTC timestamp."""
+    if not isinstance(value, str) or _TIMESTAMP_RE.fullmatch(value) is None:
+        return False
+    try:
+        # Python's datetime is the freshness evaluator; unrepresentable
+        # leap seconds and impossible calendar dates cannot pass metadata.
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, OverflowError):
+        return False
+    return parsed.utcoffset() == timezone.utc.utcoffset(parsed)
 
 
 @dataclass(frozen=True)
@@ -168,7 +178,7 @@ def validate_claim(claim: Claim) -> None:
     if claim.status in VERIFIED_STATUSES:
         _require(
             isinstance(claim.evidence_uri, str)
-            and len(claim.evidence_uri) > 0
+            and bool(claim.evidence_uri.strip())
             and len(claim.evidence_uri) <= 2048,
             "evidence_uri",
             "a resolvable evidence URI is required for "
@@ -186,7 +196,7 @@ def validate_claim(claim: Claim) -> None:
             "an RFC3339 UTC (Z) evaluation timestamp is required",
         )
         _require(
-            isinstance(claim.evaluator, str) and len(claim.evaluator) > 0,
+            isinstance(claim.evaluator, str) and bool(claim.evaluator.strip()),
             "evaluator",
             "the evaluating identity (person, service, or workflow) "
             f"is required for {claim.status} claims",
@@ -200,9 +210,17 @@ def validate_claim(claim: Claim) -> None:
                 "optional freshness horizon must be a positive integer "
                 "of days",
             )
+            evaluated = datetime.fromisoformat(
+                claim.evaluated_at.replace("Z", "+00:00"))
+            remaining_days = (datetime.max.replace(tzinfo=timezone.utc) - evaluated).days
+            _require(
+                claim.max_age_days <= remaining_days,
+                "max_age_days",
+                "freshness horizon must have a representable UTC end",
+            )
     elif claim.status == MISSING:
         _require(
-            isinstance(claim.named_gap, str) and len(claim.named_gap) > 0,
+            isinstance(claim.named_gap, str) and bool(claim.named_gap.strip()),
             "named_gap",
             "a MISSING claim must name its gap; silence is not coverage",
         )

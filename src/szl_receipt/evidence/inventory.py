@@ -3,7 +3,8 @@
 # ORCID: 0009-0001-0110-4173
 """Model evidence inventory and coverage ledger.
 
-Doctrine (non-negotiable):
+Doctrine (non-negotiable; this is structural evidence metadata, not
+artifact-byte re-verification, signer authentication, or release admission):
   - The coverage denominator is explicit: every stat reports both the
     count and the total it was computed over. "418 generated cards" is
     never equal to "418 verified models".
@@ -21,6 +22,7 @@ Doctrine (non-negotiable):
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -44,6 +46,40 @@ INVENTORY_ONLY = "inventory_only"
 CLASSIFICATIONS = (FULLY_EVIDENCED, PARTIALLY_EVIDENCED, INVENTORY_ONLY)
 
 _SLOT_STATUS_PRIORITY = (MEASURED, REPRODUCED, SELF_ASSERTED, MISSING)
+MAX_EVIDENCE_FILE_BYTES = 2 * 1024 * 1024
+
+
+def _unique_json_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite(_token):
+    raise ValueError("non-finite JSON number")
+
+
+def _finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def _bounded_int(token):
+    if len(token.lstrip("-")) > 128:
+        raise ValueError("JSON integer exceeds size limit")
+    return int(token)
+
+
+def _claim_gap(claim: Claim) -> str:
+    if claim.status == MISSING:
+        return claim.named_gap
+    return (f"only self-asserted (claim {claim.claim_id}); no "
+            "measured or reproduced artifact linked")
 
 
 class InventoryLoadError(ValueError):
@@ -121,18 +157,11 @@ class ModelEvidence:
             if not claims:
                 gaps[slot] = f"no claims recorded for slot {slot}"
                 continue
-            for c in claims:
-                if c.status == MISSING:
-                    gaps[slot] = c.named_gap
-                    break
-                if c.status == SELF_ASSERTED:
-                    gaps[slot] = (
-                        f"only self-asserted (claim {c.claim_id}); no "
-                        "measured or reproduced artifact linked"
-                    )
-            else:
-                continue
-            continue
+            status = self.slot_status(slot)
+            if status not in VERIFIED_STATUSES:
+                # Select the same status as the slot coverage denominator.
+                # Mixed-slot negative claims remain in the separate ledger.
+                gaps[slot] = _claim_gap(next(c for c in claims if c.status == status))
         return gaps
 
     @property
@@ -154,6 +183,8 @@ class ModelEvidence:
         """
         if as_of is None:
             return []
+        if not isinstance(as_of, datetime) or as_of.tzinfo is None or as_of.utcoffset() is None:
+            raise InventoryLoadError("freshness observer clock must be timezone-aware")
         stale: List[str] = []
         for c in self.claims:
             if c.status in VERIFIED_STATUSES and c.max_age_days is not None:
@@ -191,15 +222,16 @@ class EvidenceInventory:
     """A validated, immutable inventory of model evidence records."""
 
     def __init__(self, records: List[ModelEvidence]):
+        snapshot = tuple(records)
         by_id: Dict[str, ModelEvidence] = {}
-        for rec in records:
+        for rec in snapshot:
             if rec.model_id in by_id:
                 raise InventoryLoadError(
                     f"duplicate model_id {rec.model_id!r} in "
                     f"{rec.source_file!r} and {by_id[rec.model_id].source_file!r}"
                 )
             by_id[rec.model_id] = rec
-        self._records: List[ModelEvidence] = records
+        self._records = snapshot
         self._by_id = by_id
 
     @classmethod
@@ -213,14 +245,21 @@ class EvidenceInventory:
             raise InventoryLoadError(f"no evidence records under {root}")
         records: List[ModelEvidence] = []
         for fp in files:
+            if fp.is_symlink() or not fp.is_file():
+                raise InventoryLoadError(f"{fp}: evidence must be a regular, non-symlink file")
             try:
-                text = fp.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise InventoryLoadError(f"{fp}: unreadable ({exc})") from exc
+                with fp.open("rb") as handle:
+                    raw = handle.read(MAX_EVIDENCE_FILE_BYTES + 1)
+            except OSError:
+                raise InventoryLoadError(f"{fp}: unreadable evidence file") from None
+            if len(raw) > MAX_EVIDENCE_FILE_BYTES:
+                raise InventoryLoadError(f"{fp}: evidence file exceeds byte limit")
             try:
-                data = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise InventoryLoadError(f"{fp}: invalid JSON ({exc})") from exc
+                data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_members,
+                                  parse_constant=_reject_nonfinite, parse_float=_finite_float,
+                                  parse_int=_bounded_int)
+            except (ValueError, UnicodeError, RecursionError, OverflowError):
+                raise InventoryLoadError(f"{fp}: invalid or ambiguous JSON") from None
             records.append(ModelEvidence.from_dict(data, source_file=str(fp)))
         return cls(records)
 
@@ -259,6 +298,19 @@ class EvidenceInventory:
                         "named_gap": gap,
                     }
                 )
+            # A verified slot may still contain a distinct unverified claim.
+            # Keep the individual negative evidence without labeling its slot
+            # itself MISSING or SELF_ASSERTED.
+            for claim in rec.claims:
+                if (claim.status not in VERIFIED_STATUSES
+                        and rec.slot_status(claim.slot) in VERIFIED_STATUSES):
+                    negative.append({
+                        "model_id": rec.model_id,
+                        "slot": claim.slot,
+                        "issue": claim.status,
+                        "named_gap": _claim_gap(claim),
+                        "claim_id": claim.claim_id,
+                    })
             for claim_id in rec.stale_claims(as_of=as_of):
                 negative.append(
                     {
