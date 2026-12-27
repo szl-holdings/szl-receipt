@@ -49,7 +49,7 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 # RFC3339, UTC only. Naive timestamps and non-zero offsets are rejected:
 # evidence without an unambiguous timezone is not evidence.
 _TIMESTAMP_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|\+00:00)$"
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,6})?(Z|\+00:00)$"
 )
 _CLAIM_ID_ALPHABET = set(string.ascii_lowercase + string.digits + "-_/")
 
@@ -69,17 +69,25 @@ def is_valid_digest(value: Any) -> bool:
             and value != "0" * 64)
 
 
+def _parse_utc_timestamp(value: Any) -> datetime:
+    """Exact microsecond RFC3339 UTC parsing across Python 3.10+."""
+    match = _TIMESTAMP_RE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("invalid UTC timestamp")
+    # Older fromisoformat accepts only 3 or 6 fractional digits. Normalize
+    # one through six digits without truncation or rounding.
+    fraction = (match.group(7) or "")[1:]
+    normalized = value[:19] + ("." + fraction.ljust(6, "0") if fraction else "")
+    return datetime.fromisoformat(normalized + "+00:00")
+
+
 def is_valid_utc_timestamp(value: Any) -> bool:
-    """True for a calendar-valid, Python-representable RFC3339 UTC timestamp."""
-    if not isinstance(value, str) or _TIMESTAMP_RE.fullmatch(value) is None:
-        return False
+    """True for a calendar-valid UTC timestamp at exact microsecond resolution."""
     try:
-        # Python's datetime is the freshness evaluator; unrepresentable
-        # leap seconds and impossible calendar dates cannot pass metadata.
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        _parse_utc_timestamp(value)
     except (ValueError, OverflowError):
         return False
-    return parsed.utcoffset() == timezone.utc.utcoffset(parsed)
+    return True
 
 
 @dataclass(frozen=True)
@@ -210,8 +218,7 @@ def validate_claim(claim: Claim) -> None:
                 "optional freshness horizon must be a positive integer "
                 "of days",
             )
-            evaluated = datetime.fromisoformat(
-                claim.evaluated_at.replace("Z", "+00:00"))
+            evaluated = _parse_utc_timestamp(claim.evaluated_at)
             remaining_days = (datetime.max.replace(tzinfo=timezone.utc) - evaluated).days
             _require(
                 claim.max_age_days <= remaining_days,

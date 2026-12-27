@@ -147,10 +147,10 @@ class EvidenceService:
         }
 
     def _coverage(self, as_of: Optional[str]) -> Dict[str, Any]:
-        from datetime import datetime
+        from .claims import _parse_utc_timestamp
 
         instant = (
-            datetime.fromisoformat(as_of.replace("Z", "+00:00"))
+            _parse_utc_timestamp(as_of)
             if as_of
             else None
         )
