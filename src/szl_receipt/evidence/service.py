@@ -49,16 +49,16 @@ _CONTENT_TYPES = {
 _VIEWER_FILES = ("index.html", "app.js", "style.css")
 
 
-def _parse_as_of(value: str) -> Optional[str]:
+def _parse_as_of(value: Optional[str]) -> Optional[str]:
     """Validate the optional ?as_of= coverage staleness instant."""
     from .claims import is_valid_utc_timestamp
 
-    if value and not is_valid_utc_timestamp(value):
+    if value is not None and not is_valid_utc_timestamp(value):
         raise ValueError(
             "as_of must be an RFC3339 UTC (Z) timestamp, e.g. "
             "2026-11-23T00:00:00Z"
         )
-    return value or None
+    return value
 
 
 class EvidenceService:
@@ -73,9 +73,17 @@ class EvidenceService:
     def handle(self, path: str, query: str) -> Tuple[int, Dict[str, Any]]:
         parsed = urlparse(path)
         segments = [unquote(s) for s in parsed.path.strip("/").split("/") if s]
-        params = parse_qs(query)
         try:
-            as_of = _parse_as_of((params.get("as_of") or [""])[0])
+            # Keep blank values visible: omission is the only way to opt out
+            # of observer-time evaluation. Never select one of duplicate
+            # clocks, even when the first is a valid UTC timestamp.
+            params = parse_qs(query, keep_blank_values=True, errors="strict")
+            values = params.get("as_of")
+            if values is not None and len(values) != 1:
+                raise ValueError("as_of must occur exactly once when supplied")
+            as_of = _parse_as_of(values[0] if values is not None else None)
+        except UnicodeError:
+            return 400, {"error": {"code": "bad_request", "message": "invalid query encoding"}}
         except ValueError as exc:
             return 400, {"error": {"code": "bad_request", "message": str(exc)}}
         if segments == ["api", "models"]:

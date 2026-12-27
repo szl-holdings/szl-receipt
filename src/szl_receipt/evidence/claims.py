@@ -153,19 +153,31 @@ class Claim:
             claim_id=data["claim_id"],
             slot=data["slot"],
             status=data["status"],
-            summary=str(data.get("summary", "")),
+            summary=data.get("summary", ""),
             evidence_uri=data.get("evidence_uri", ""),
             artifact_digest=data.get("artifact_digest", ""),
             evaluated_at=data.get("evaluated_at", ""),
             evaluator=data.get("evaluator", ""),
             named_gap=data.get("named_gap", ""),
             max_age_days=data.get("max_age_days"),
-            notes=str(data.get("notes", "")),
+            notes=data.get("notes", ""),
         )
 
 
 def validate_claim(claim: Claim) -> None:
     """Fail-closed validation of one claim. Raises ClaimValidationError."""
+    # Frozen dataclasses do not freeze mutable field values. Enforce exact
+    # primitives on every constructor path, including unused optional fields
+    # on unverified claims; never coerce an object to prose.
+    for field in ("claim_id", "slot", "status", "summary", "evidence_uri",
+                  "artifact_digest", "evaluated_at", "evaluator", "named_gap", "notes"):
+        _require(type(getattr(claim, field)) is str, field, "must be a string")
+    _require(
+        claim.max_age_days is None or
+        (type(claim.max_age_days) is int and claim.max_age_days > 0),
+        "max_age_days",
+        "optional freshness horizon must be a positive integer of days",
+    )
     _require(
         isinstance(claim.claim_id, str)
         and 0 < len(claim.claim_id) <= 128
@@ -210,14 +222,6 @@ def validate_claim(claim: Claim) -> None:
             f"is required for {claim.status} claims",
         )
         if claim.max_age_days is not None:
-            _require(
-                isinstance(claim.max_age_days, int)
-                and not isinstance(claim.max_age_days, bool)
-                and claim.max_age_days > 0,
-                "max_age_days",
-                "optional freshness horizon must be a positive integer "
-                "of days",
-            )
             evaluated = _parse_utc_timestamp(claim.evaluated_at)
             remaining_days = (datetime.max.replace(tzinfo=timezone.utc) - evaluated).days
             _require(
