@@ -3,7 +3,8 @@
 # ORCID: 0009-0001-0110-4173
 """Model evidence inventory and coverage ledger.
 
-Doctrine (non-negotiable):
+Doctrine (non-negotiable; this is structural evidence metadata, not
+artifact-byte re-verification, signer authentication, or release admission):
   - The coverage denominator is explicit: every stat reports both the
     count and the total it was computed over. "418 generated cards" is
     never equal to "418 verified models".
@@ -21,6 +22,9 @@ Doctrine (non-negotiable):
 from __future__ import annotations
 
 import json
+import math
+import os
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,6 +39,7 @@ from .claims import (
     VERIFIED_STATUSES,
     Claim,
     ClaimValidationError,
+    _parse_utc_timestamp,
 )
 
 FULLY_EVIDENCED = "fully_evidenced"
@@ -44,10 +49,88 @@ INVENTORY_ONLY = "inventory_only"
 CLASSIFICATIONS = (FULLY_EVIDENCED, PARTIALLY_EVIDENCED, INVENTORY_ONLY)
 
 _SLOT_STATUS_PRIORITY = (MEASURED, REPRODUCED, SELF_ASSERTED, MISSING)
+MAX_EVIDENCE_FILE_BYTES = 2 * 1024 * 1024
+
+
+def _unique_json_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite(_token):
+    raise ValueError("non-finite JSON number")
+
+
+def _finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def _bounded_int(token):
+    if len(token.lstrip("-")) > 128:
+        raise ValueError("JSON integer exceeds size limit")
+    return int(token)
+
+
+def _claim_gap(claim: Claim) -> str:
+    if claim.status == MISSING:
+        return claim.named_gap
+    return (f"only self-asserted (claim {claim.claim_id}); no "
+            "measured or reproduced artifact linked")
 
 
 class InventoryLoadError(ValueError):
     """Raised when an evidence file or directory fails validation."""
+
+
+def _observer_utc(as_of: Optional[datetime]) -> Optional[datetime]:
+    if as_of is None:
+        return None
+    try:
+        if (not isinstance(as_of, datetime) or as_of.tzinfo is None
+                or as_of.utcoffset() is None):
+            raise ValueError("naive observer clock")
+        return as_of.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise InventoryLoadError("freshness observer clock must be representable and timezone-aware") from None
+
+
+def _read_evidence_file(fp: Path) -> bytes:
+    """Admit only the same regular file identity before reading its bytes."""
+    fd = None
+    try:
+        before = os.lstat(fp)
+        if not stat.S_ISREG(before.st_mode) or not before.st_ino:
+            raise InventoryLoadError(f"{fp}: evidence must be an identifiable regular, non-symlink file")
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        fd = os.open(fp, flags)
+        actual = os.fstat(fd)
+        after = os.lstat(fp)
+        # O_NOFOLLOW where supported, plus identity check on every platform.
+        # Never read a substituted file even if it is another regular JSON.
+        if (not stat.S_ISREG(actual.st_mode) or not stat.S_ISREG(after.st_mode) or
+                (actual.st_dev, actual.st_ino) != (before.st_dev, before.st_ino) or
+                (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)):
+            raise InventoryLoadError(f"{fp}: evidence file identity changed before read")
+        if actual.st_size > MAX_EVIDENCE_FILE_BYTES:
+            raise InventoryLoadError(f"{fp}: evidence file exceeds byte limit")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(MAX_EVIDENCE_FILE_BYTES + 1)
+        if len(raw) > MAX_EVIDENCE_FILE_BYTES:
+            raise InventoryLoadError(f"{fp}: evidence file exceeds byte limit")
+        return raw
+    except OSError:
+        raise InventoryLoadError(f"{fp}: unreadable evidence file") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -58,6 +141,27 @@ class ModelEvidence:
     revision: str
     claims: tuple = ()
     source_file: str = ""
+
+    def __post_init__(self) -> None:
+        # The public constructor is also an admission boundary, not just
+        # from_dict. Snapshot caller-owned sequences before deriving coverage.
+        for field in ("model_id", "revision"):
+            value = getattr(self, field)
+            if not isinstance(value, str) or not value.strip():
+                raise InventoryLoadError(f"field {field!r} must be a non-empty string")
+        if not isinstance(self.source_file, str):
+            raise InventoryLoadError("source_file must be a string")
+        if not isinstance(self.claims, (tuple, list)):
+            raise InventoryLoadError("claims must be a tuple or list of validated Claim objects")
+        seen = set()
+        snapshot = tuple(self.claims)
+        for claim in snapshot:
+            if type(claim) is not Claim:
+                raise InventoryLoadError("claims must be validated Claim objects")
+            if claim.claim_id in seen:
+                raise InventoryLoadError("contradictory claims — duplicate claim_id")
+            seen.add(claim.claim_id)
+        object.__setattr__(self, "claims", snapshot)
 
     @classmethod
     def from_dict(
@@ -121,18 +225,11 @@ class ModelEvidence:
             if not claims:
                 gaps[slot] = f"no claims recorded for slot {slot}"
                 continue
-            for c in claims:
-                if c.status == MISSING:
-                    gaps[slot] = c.named_gap
-                    break
-                if c.status == SELF_ASSERTED:
-                    gaps[slot] = (
-                        f"only self-asserted (claim {c.claim_id}); no "
-                        "measured or reproduced artifact linked"
-                    )
-            else:
-                continue
-            continue
+            status = self.slot_status(slot)
+            if status not in VERIFIED_STATUSES:
+                # Select the same status as the slot coverage denominator.
+                # Mixed-slot negative claims remain in the separate ledger.
+                gaps[slot] = _claim_gap(next(c for c in claims if c.status == status))
         return gaps
 
     @property
@@ -152,6 +249,7 @@ class ModelEvidence:
         Staleness is surfacing, not upgrading: a stale claim keeps its
         status but appears in the negative-evidence ledger.
         """
+        as_of = _observer_utc(as_of)
         if as_of is None:
             return []
         stale: List[str] = []
@@ -182,24 +280,25 @@ class ModelEvidence:
 
 
 def _parse_utc(stamp: str) -> datetime:
-    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(
-        timezone.utc
-    )
+    return _parse_utc_timestamp(stamp)
 
 
 class EvidenceInventory:
     """A validated, immutable inventory of model evidence records."""
 
     def __init__(self, records: List[ModelEvidence]):
+        snapshot = tuple(records)
         by_id: Dict[str, ModelEvidence] = {}
-        for rec in records:
+        for rec in snapshot:
+            if type(rec) is not ModelEvidence:
+                raise InventoryLoadError("inventory requires validated ModelEvidence objects")
             if rec.model_id in by_id:
                 raise InventoryLoadError(
                     f"duplicate model_id {rec.model_id!r} in "
                     f"{rec.source_file!r} and {by_id[rec.model_id].source_file!r}"
                 )
             by_id[rec.model_id] = rec
-        self._records: List[ModelEvidence] = records
+        self._records = snapshot
         self._by_id = by_id
 
     @classmethod
@@ -213,14 +312,13 @@ class EvidenceInventory:
             raise InventoryLoadError(f"no evidence records under {root}")
         records: List[ModelEvidence] = []
         for fp in files:
+            raw = _read_evidence_file(fp)
             try:
-                text = fp.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise InventoryLoadError(f"{fp}: unreadable ({exc})") from exc
-            try:
-                data = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise InventoryLoadError(f"{fp}: invalid JSON ({exc})") from exc
+                data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_members,
+                                  parse_constant=_reject_nonfinite, parse_float=_finite_float,
+                                  parse_int=_bounded_int)
+            except (ValueError, UnicodeError, RecursionError, OverflowError):
+                raise InventoryLoadError(f"{fp}: invalid or ambiguous JSON") from None
             records.append(ModelEvidence.from_dict(data, source_file=str(fp)))
         return cls(records)
 
@@ -240,6 +338,7 @@ class EvidenceInventory:
 
     def coverage(self, as_of: Optional[datetime] = None) -> Dict[str, Any]:
         """Coverage ledger with an explicit denominator and gaps named."""
+        as_of = _observer_utc(as_of)
         n = len(self._records)
         counts = {c: 0 for c in CLASSIFICATIONS}
         slot_totals: Dict[str, Dict[str, int]] = {
@@ -259,6 +358,31 @@ class EvidenceInventory:
                         "named_gap": gap,
                     }
                 )
+            # A verified slot may still contain a distinct unverified claim.
+            # Keep the individual negative evidence without labeling its slot
+            # itself MISSING or SELF_ASSERTED.
+            for claim in rec.claims:
+                if (claim.status not in VERIFIED_STATUSES
+                        and rec.slot_status(claim.slot) in VERIFIED_STATUSES):
+                    negative.append({
+                        "model_id": rec.model_id,
+                        "slot": claim.slot,
+                        "issue": claim.status,
+                        "named_gap": _claim_gap(claim),
+                        "claim_id": claim.claim_id,
+                    })
+            # A timestamp after the observer instant is not fresh current
+            # evidence. Report it separately; preserve structural coverage.
+            if as_of is not None:
+                for claim in rec.claims:
+                    if claim.status in VERIFIED_STATUSES and _parse_utc(claim.evaluated_at) > as_of:
+                        negative.append({
+                            "model_id": rec.model_id,
+                            "slot": claim.slot,
+                            "issue": "future_evaluation",
+                            "named_gap": "claim evaluation timestamp is after observer clock",
+                            "claim_id": claim.claim_id,
+                        })
             for claim_id in rec.stale_claims(as_of=as_of):
                 negative.append(
                     {

@@ -23,6 +23,7 @@ from __future__ import annotations
 import re
 import string
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional
 
 MEASURED = "MEASURED"
@@ -48,7 +49,7 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 # RFC3339, UTC only. Naive timestamps and non-zero offsets are rejected:
 # evidence without an unambiguous timezone is not evidence.
 _TIMESTAMP_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|\+00:00)$"
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,6})?(Z|\+00:00)$"
 )
 _CLAIM_ID_ALPHABET = set(string.ascii_lowercase + string.digits + "-_/")
 
@@ -63,13 +64,30 @@ def _require(condition: bool, key: str, problem: str) -> None:
 
 
 def is_valid_digest(value: Any) -> bool:
-    """True iff *value* is a lowercase 64-char hex sha256 string."""
-    return isinstance(value, str) and bool(_DIGEST_RE.match(value))
+    """True iff *value* is an exact non-placeholder lowercase SHA-256 string."""
+    return (isinstance(value, str) and _DIGEST_RE.fullmatch(value) is not None
+            and value != "0" * 64)
+
+
+def _parse_utc_timestamp(value: Any) -> datetime:
+    """Exact microsecond RFC3339 UTC parsing across Python 3.10+."""
+    match = _TIMESTAMP_RE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("invalid UTC timestamp")
+    # Older fromisoformat accepts only 3 or 6 fractional digits. Normalize
+    # one through six digits without truncation or rounding.
+    fraction = (match.group(7) or "")[1:]
+    normalized = value[:19] + ("." + fraction.ljust(6, "0") if fraction else "")
+    return datetime.fromisoformat(normalized + "+00:00")
 
 
 def is_valid_utc_timestamp(value: Any) -> bool:
-    """True iff *value* is an RFC3339 Z / +00:00 UTC timestamp."""
-    return isinstance(value, str) and bool(_TIMESTAMP_RE.match(value))
+    """True for a calendar-valid UTC timestamp at exact microsecond resolution."""
+    try:
+        _parse_utc_timestamp(value)
+    except (ValueError, OverflowError):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -135,19 +153,31 @@ class Claim:
             claim_id=data["claim_id"],
             slot=data["slot"],
             status=data["status"],
-            summary=str(data.get("summary", "")),
+            summary=data.get("summary", ""),
             evidence_uri=data.get("evidence_uri", ""),
             artifact_digest=data.get("artifact_digest", ""),
             evaluated_at=data.get("evaluated_at", ""),
             evaluator=data.get("evaluator", ""),
             named_gap=data.get("named_gap", ""),
             max_age_days=data.get("max_age_days"),
-            notes=str(data.get("notes", "")),
+            notes=data.get("notes", ""),
         )
 
 
 def validate_claim(claim: Claim) -> None:
     """Fail-closed validation of one claim. Raises ClaimValidationError."""
+    # Frozen dataclasses do not freeze mutable field values. Enforce exact
+    # primitives on every constructor path, including unused optional fields
+    # on unverified claims; never coerce an object to prose.
+    for field in ("claim_id", "slot", "status", "summary", "evidence_uri",
+                  "artifact_digest", "evaluated_at", "evaluator", "named_gap", "notes"):
+        _require(type(getattr(claim, field)) is str, field, "must be a string")
+    _require(
+        claim.max_age_days is None or
+        (type(claim.max_age_days) is int and claim.max_age_days > 0),
+        "max_age_days",
+        "optional freshness horizon must be a positive integer of days",
+    )
     _require(
         isinstance(claim.claim_id, str)
         and 0 < len(claim.claim_id) <= 128
@@ -168,7 +198,7 @@ def validate_claim(claim: Claim) -> None:
     if claim.status in VERIFIED_STATUSES:
         _require(
             isinstance(claim.evidence_uri, str)
-            and len(claim.evidence_uri) > 0
+            and bool(claim.evidence_uri.strip())
             and len(claim.evidence_uri) <= 2048,
             "evidence_uri",
             "a resolvable evidence URI is required for "
@@ -186,23 +216,22 @@ def validate_claim(claim: Claim) -> None:
             "an RFC3339 UTC (Z) evaluation timestamp is required",
         )
         _require(
-            isinstance(claim.evaluator, str) and len(claim.evaluator) > 0,
+            isinstance(claim.evaluator, str) and bool(claim.evaluator.strip()),
             "evaluator",
             "the evaluating identity (person, service, or workflow) "
             f"is required for {claim.status} claims",
         )
         if claim.max_age_days is not None:
+            evaluated = _parse_utc_timestamp(claim.evaluated_at)
+            remaining_days = (datetime.max.replace(tzinfo=timezone.utc) - evaluated).days
             _require(
-                isinstance(claim.max_age_days, int)
-                and not isinstance(claim.max_age_days, bool)
-                and claim.max_age_days > 0,
+                claim.max_age_days <= remaining_days,
                 "max_age_days",
-                "optional freshness horizon must be a positive integer "
-                "of days",
+                "freshness horizon must have a representable UTC end",
             )
     elif claim.status == MISSING:
         _require(
-            isinstance(claim.named_gap, str) and len(claim.named_gap) > 0,
+            isinstance(claim.named_gap, str) and bool(claim.named_gap.strip()),
             "named_gap",
             "a MISSING claim must name its gap; silence is not coverage",
         )
